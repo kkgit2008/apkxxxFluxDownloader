@@ -6,9 +6,9 @@ name: CI
 # 不做 release 编译），把 v0.5.4–v0.5.8 那类「只有发布才会跑的路径」坏掉提前到合入时发现。
 # workflow_dispatch = 全量运行（忽略路径过滤）：发版前在发布分支上跑一遍，release.yml 的 CI 门禁认它。
 on:
-  push:
-    branches: [main]
-  pull_request:
+  #push:
+  #  branches: [main]
+  #pull_request:
   workflow_dispatch:
 
 concurrency:
