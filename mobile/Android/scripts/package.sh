@@ -95,8 +95,12 @@ echo "==> gradle :app:assembleRelease $VERSION ($ABIS)"
 APK_DIR="$ANDROID_ROOT/app/build/outputs/apk/release"
 rm -rf "$OUT"
 mkdir -p "$OUT"
+
 IFS=',' read -ra ABI_LIST <<< "$ABIS"
-for flavor in universal "${ABI_LIST[@]}"; do
+
+FLAVORS=(universal "${ABI_LIST[@]}"); [ "${#ABI_LIST[@]}" -eq 1 ] && FLAVORS=("${ABI_LIST[@]}")
+for flavor in "${FLAVORS[@]}"; do
+#for flavor in universal "${ABI_LIST[@]}"; do
   SRC="$APK_DIR/app-$flavor-release.apk"
   [ -f "$SRC" ] || { echo "gradle produced no $SRC" >&2; exit 1; }
   DEST="$OUT/FluxDown-$VERSION-android-native-$flavor.apk"
@@ -115,6 +119,7 @@ for flavor in universal "${ABI_LIST[@]}"; do
 done
 
 echo "==> signer"
-"$APKSIGNER" verify --print-certs "$OUT/FluxDown-$VERSION-android-native-universal.apk" 2>/dev/null | grep -E 'DN|SHA-256'
+#"$APKSIGNER" verify --print-certs "$OUT/FluxDown-$VERSION-android-native-universal.apk" 2>/dev/null | grep -E 'DN|SHA-256'
+"$APKSIGNER" verify --print-certs "$OUT/FluxDown-$VERSION-android-native-${FLAVORS[0]}.apk" 2>/dev/null | grep -E 'DN|SHA-256'
 (cd "$OUT" && shasum -a 256 ./*.apk | sed 's# \./# #' > SHA256SUMS.txt && cat SHA256SUMS.txt)
 echo "==> packaged $VERSION into $OUT"
