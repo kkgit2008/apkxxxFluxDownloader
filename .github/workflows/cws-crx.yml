@@ -4,8 +4,7 @@ name: Chrome Store CRX
 # 供无法直接打开商店的用户离线安装：商店签名包的扩展 ID 与商店一致，装好后由 Chrome 照常自动更新。
 # 审核异步完成，release.yml 推 tag 时拿不到新包，所以这里定时轮询。逻辑见 .github/scripts/cws_crx.py。
 on:
-  schedule:
-    - cron: "17 */2 * * *"
+  
   workflow_dispatch:
 
 permissions:
