@@ -1,4 +1,6 @@
-name: CI
+### 注意:这几个工作流需要消耗很多额度，不要频繁构建！！！
+
+name: CI-此工作流消耗额度很高！
 
 # 合并前门禁：与 AGENTS.md 一致（fmt + clippy -D warnings），按 crate 分组 nextest（禁 --workspace），
 # 并构建 Web SPA / 官网 / 扩展，避免构建期问题只在 v* tag 发布流水线里暴露。
