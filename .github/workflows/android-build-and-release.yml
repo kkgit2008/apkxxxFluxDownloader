@@ -1,0 +1,363 @@
+name: Build With Flutter & release
+
+on:
+  # 每次提交（任何分支）都自动构建 release 版 APK，版本号取 pubspec.yaml；
+  # 发布（GitHub Release）只在默认分支上进行。也可以在 Actions 页面手动运行并填写下面的参数。
+  push:
+    branches:
+      - '**'
+    # 只在这些路径发生变化时构建，改文档 / README 不再触发，省运行分钟数
+    paths:
+      - 'lib/**'
+      - 'android/**'
+      - 'assets/**'
+      - 'pubspec.yaml'
+      - 'pubspec.lock'
+      - 'tool/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: '版本名称(如 1.0.0，可留空)'
+        required: false
+        type: string
+        default: ''
+      build_type:
+        description: '构建类型'
+        required: true
+        type: choice
+        default: 'release'
+        options:
+          - all
+          - debug
+          - release
+      prerelease:
+        description: '是否预发布(仅release可发布)'
+        required: true
+        type: boolean
+        default: false
+      release_body:
+        description: '发布说明(留空则自动生成)'
+        required: false
+        type: string
+        default: ''
+
+env:
+  FLUTTER_VERSION: '3.50.3'
+  MIN_APK_SIZE_BYTES: '1000000'
+  # 构件保留天数：手动运行留 7 天，push 触发只留 1 天，避免占满 Actions 存储额度
+  # flutter-DART版本对应关系: https://blog.csdn.net/zhukui66/article/details/133300093
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  prepare:
+    name: Prepare Build Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      build_types: ${{ steps.matrix.outputs.build_types }}
+    steps:
+      - name: Resolve Build Types
+        id: matrix
+        run: |
+          set -euo pipefail
+          # 手动运行时按填写的构建类型；每次提交触发的运行没有输入，默认只构建 release
+          case "${{ inputs.build_type || 'release' }}" in
+            all)
+              build_types='["debug","release"]'
+              ;;
+            debug)
+              build_types='["debug"]'
+              ;;
+            release)
+              build_types='["release"]'
+              ;;
+            *)
+              echo "Unknown build_type: ${{ inputs.build_type }}" >&2
+              exit 1
+              ;;
+          esac
+          echo "build_types=${build_types}" >> "$GITHUB_OUTPUT"
+          echo "=== build_types ==="
+          cat "$GITHUB_OUTPUT"
+
+      - name: Purge Old Artifacts
+        # 兜底清理：删除创建超过 2 天的旧构件，防止历史构件把存储额度吃满导致
+        # upload-artifact 报 Artifact storage quota has been hit
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          cutoff=$(date -u -d '2 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          total=0
+          ids=$(gh api "repos/${{ github.repository }}/actions/artifacts" \
+            --paginate -q ".artifacts[] | select(.created_at < \"$cutoff\") | .id")
+          for id in $ids; do
+            if gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id" >/dev/null 2>&1; then
+              total=$((total + 1))
+            fi
+          done
+          echo "已清理 ${total} 个旧构件（创建时间早于 ${cutoff}）"
+
+  build_apk:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      # debug失败不连带跳过release
+      matrix:
+        # abi_type: ['arm64-v8a', 'armeabi-v7a', 'x86_64']
+        build_type: ${{ fromJSON(needs.prepare.outputs.build_types) }}
+
+    name: Build ${{ matrix.build_type }} APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+
+      - name: Cancel Previous Runs
+        uses: styfle/cancel-workflow-action@0.13.1
+        with:
+          access_token: ${{ github.token }}
+
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Set Short SHA
+        id: set_sha
+        run: echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve Version
+        id: version
+        run: |
+          set -euo pipefail
+          raw_name="${{ inputs.version_name }}"
+          full=$(grep '^version:' pubspec.yaml | awk '{print $2}')
+          if [ -z "$full" ]; then
+            echo "Invalid pubspec.yaml: missing version line" >&2
+            exit 1
+          fi
+          if [[ ! "$full" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+][0-9]+)?$ ]]; then
+            echo "Invalid pubspec version format: $full" >&2
+            exit 1
+          fi
+
+          old_name="${full%%+*}"
+          if [[ "$full" == *"+"* ]]; then
+            old_build="${full#*+}"
+          else
+            old_build=0
+          fi
+
+          if [ -n "$raw_name" ]; then
+            raw_name="${raw_name#v}"
+            if [[ "$raw_name" == *"+"* ]]; then
+              name="${raw_name%%+*}"
+              new="$raw_name"
+            else
+              name="$raw_name"
+              if [ "$name" != "$old_name" ]; then
+                new_build=$((old_build + 1))
+              else
+                new_build="$old_build"
+              fi
+              new="$name+$new_build"
+            fi
+            if [[ ! "$name" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Invalid version_name input: $raw_name" >&2
+              exit 1
+            fi
+            sed -i "s/^version:.*/version: $new/" pubspec.yaml
+          else
+            name="$old_name"
+          fi
+
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "=== pubspec version ==="
+          grep '^version:' pubspec.yaml
+
+      - name: Set Up JDK
+        # JDK 要在 Flutter 之前
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set Up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          cache: true
+
+      - name: Cache Gradle Dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('**/gradle-wrapper.properties', '**/pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Install Dependencies
+        run: flutter pub get
+
+      - name: Generate Version File
+        run: |
+          if [ -f tool/gen_version.dart ]; then
+            dart run tool/gen_version.dart
+          fi
+
+      - name: Tune Gradle Memory
+        working-directory: android
+        run: |
+          set -euo pipefail
+          if grep -q "^org.gradle.jvmargs=" gradle.properties; then
+            # 存在则替换原有配置
+            sed -i 's/^org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g/' gradle.properties
+          else
+            # 不存在则在文件末尾安全新增（加换行避免拼接）
+            printf "\norg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g\n" >> gradle.properties
+          fi
+          echo "=== gradle.properties ===" && cat gradle.properties
+
+      - name: Build ${{ matrix.build_type }} APK (split per ABI)
+        # 按 CPU 架构拆分成三个 APK：arm64-v8a、armeabi-v7a、x86_64，
+        # 每个只带一种架构的 Flutter 引擎，体积约为通用包的三分之一，下载时按手机架构选一个即可
+        run: flutter build apk --${{ matrix.build_type }} --split-per-abi
+
+      - name: Locate And Verify APKs
+        id: locate
+        run: |
+          set -euo pipefail
+          type="${{ matrix.build_type }}"
+          apk_dir="build/app/outputs/flutter-apk"
+          echo "=== All APK files under build/app/outputs ==="
+          find build/app/outputs -name "*.apk" -type f -print || true
+
+          paths=""
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            src="${apk_dir}/app-${abi}-${type}.apk"
+            if [ ! -f "$src" ]; then
+              echo "APK not found for abi=${abi} build_type=${type}: $src" >&2
+              exit 1
+            fi
+            size=$(stat -c%s "$src")
+            if [ "$size" -lt "${{ env.MIN_APK_SIZE_BYTES }}" ]; then
+              echo "APK too small ($size bytes), build may have failed: $src" >&2
+              exit 1
+            fi
+            # APK 本质是 zip，用 unzip -t 校验完整性
+            if ! unzip -tq "$src" >/dev/null 2>&1; then
+              echo "Not a valid APK/ZIP: $src" >&2
+              exit 1
+            fi
+            # 写绝对路径：下一步会先进入输出目录再处理
+            paths="${paths}$(realpath "$src")"$'\n'
+            echo "=== located and verified: $src ($size bytes) ==="
+          done
+          echo "apk_paths<<EOF" >> "$GITHUB_OUTPUT"
+          printf "%s" "$paths" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Package APKs (SHA256 + ZIP per ABI)
+        id: package
+        run: |
+          set -euo pipefail
+          version="${{ steps.version.outputs.name }}"
+          type="${{ matrix.build_type }}"
+          apk_dir="build/app/outputs/flutter-apk"
+          cd "$apk_dir"
+
+          zip_paths=""
+          sha_paths=""
+          # 上一步的输出是多行文本（每行一个 APK 的绝对路径），逐行读取；
+          # 不能直接写进 for 的列表里，否则换行会变成语法错误
+          while IFS= read -r src; do
+            if [ -z "$src" ]; then continue; fi
+            # 文件名形如 app-<abi>-<type>.apk
+            base="$(basename "$src" .apk)"
+            abi="${base#app-}"
+            abi="${abi%-*}"
+
+            apk_name="App_v${version}_${type}_${abi}.apk"
+            sha_name="${apk_name}.sha256"
+            zip_name="App_v${version}_${type}_${abi}_android.zip"
+
+            cp "$src" "$apk_name"
+            # 生成 .sha256，内容里的文件名就是 apk_name
+            sha256sum "$apk_name" > "$sha_name"
+            # 校验 sha256 行格式（64位十六进制 + 分隔符）
+            if ! grep -Eq '^[0-9a-f]{64}[[:space:]]' "$sha_name"; then
+              echo "Invalid sha256 line format" >&2
+              exit 1
+            fi
+            # 复核摘要与文件是否一致
+            sha256sum -c "$sha_name"
+
+            # 将 apk 和 sha256 平铺打进 zip，解压后可直接校验
+            rm -f "$zip_name"
+            zip -j "$zip_name" "$apk_name" "$sha_name"
+
+            # 校验 zip 内条目：恰好 2 个，且不含嵌套 .zip
+            entries=$(unzip -Z1 "$zip_name" | sed '/^$/d' | wc -l)
+            if [ "$entries" -ne 2 ]; then
+              echo "Unexpected zip entries: $entries in $zip_name" >&2
+              unzip -l "$zip_name" >&2
+              exit 1
+            fi
+            if unzip -Z1 "$zip_name" | grep -q '\.zip$'; then
+              echo "Nested zip detected inside package zip: $zip_name" >&2
+              unzip -l "$zip_name" >&2
+              exit 1
+            fi
+
+            zip_paths="${zip_paths}$(pwd)/${zip_name}"$'\n'
+            sha_paths="${sha_paths}$(pwd)/${sha_name}"$'\n'
+            echo "=== ${abi}: $(stat -c%s "$apk_name") bytes ==="
+          done <<< "${{ steps.locate.outputs.apk_paths }}"
+
+          echo "zip_paths<<EOF" >> "$GITHUB_OUTPUT"
+          printf "%s" "$zip_paths" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+          echo "sha_paths<<EOF" >> "$GITHUB_OUTPUT"
+          printf "%s" "$sha_paths" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+          echo "=== Package outputs ==="
+          ls -la
+          echo "=== Release assets ==="
+          echo "$zip_paths"
+
+      - name: Upload ${{ matrix.build_type }} Packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: apk_${{ matrix.build_type }}_${{ steps.set_sha.outputs.short_sha }}
+          # 只传 zip（内含 apk 与 sha256），不再重复上传 apk 原件，
+          # 同一份内容存两份是额度被吃满的主要原因
+          path: ${{ steps.package.outputs.zip_paths }}
+          # 手动运行留 7 天方便下载，push 触发的只留 1 天，到期自动回收
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && 7 || 1 }}
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        # 手动运行时总会发布；每次提交触发的运行只在默认分支上发布（其他分支只构建、上传构件）
+        if: >-
+          matrix.build_type == 'release' &&
+          (github.event_name == 'workflow_dispatch' ||
+           github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.name }}
+          name: v${{ steps.version.outputs.name }}
+          body: ${{ inputs.release_body }}
+          # 默认是正式发布（false）；手动运行时可以勾选“预发布”
+          prerelease: ${{ inputs.prerelease || false }}
+          # 三个架构各一个 zip，按手机架构下载对应的一个即可；
+          # Release 资产不占 Actions 构件存储额度，适合长期放产物
+          files: ${{ steps.package.outputs.zip_paths }}
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
