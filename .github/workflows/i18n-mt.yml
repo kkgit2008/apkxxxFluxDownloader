@@ -11,9 +11,9 @@ name: i18n MT
 # Secrets：DASHSCOPE_API_KEY（必填）、I18N_BOT_TOKEN（可选，PAT / App token；用它推送才会触发
 # 后续 CI，且 main 有保护规则时须具备绕过权限）。Variables：QWEN_MT_MODEL、DASHSCOPE_BASE_URL（可选）。
 on:
-  schedule:
-    # 每日 06:30（UTC+8）：翻译前一天的变化，并重试上轮失败 / 顺延的条目。
-    - cron: "30 22 * * *"
+  #schedule:
+    ## 每日 06:30（UTC+8）：翻译前一天的变化，并重试上轮失败 / 顺延的条目。
+    #- cron: "30 22 * * *"
   workflow_dispatch:
     inputs:
       target:
