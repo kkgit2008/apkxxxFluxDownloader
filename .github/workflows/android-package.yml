@@ -9,7 +9,14 @@
 # 签名用 ANDROID_NATIVE_*，与旧 Flutter APK 的密钥不同，不能互相覆盖安装；缺少签名配置即失败。
 # Secrets：ANDROID_NATIVE_KEYSTORE_BASE64 / ANDROID_NATIVE_KEYSTORE_PASSWORD / ANDROID_NATIVE_KEY_ALIAS /
 #          ANDROID_NATIVE_KEY_PASSWORD / FLUXCLOUD_BASE_URL（可选）。凭据说明见 .omp/knowledge/ops.md「原生 Android 打包」。
-name: Android Native Package
+
+
+
+### 注意:这几个工作流需要消耗很多额度，不要频繁构建！！！
+
+
+
+name: AndroidPackage-此工作流消耗额度很高
 run-name: Android Native Package ${{ inputs.version }}
 on:
   workflow_dispatch:
