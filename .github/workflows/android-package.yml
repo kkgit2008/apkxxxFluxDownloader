@@ -164,4 +164,4 @@ jobs:
             ${{ runner.temp }}/apk/*.apk
             ${{ runner.temp }}/apk/SHA256SUMS.txt
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 2
