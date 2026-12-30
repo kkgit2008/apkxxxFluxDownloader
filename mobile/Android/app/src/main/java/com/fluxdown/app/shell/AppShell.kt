@@ -306,6 +306,8 @@ private fun PageStack(modifier: Modifier, route: Route?, expanded: Boolean, pagi
     val roots = rememberSaveableStateHolder()
     val pagingEnabled = !pagingBlocked && nav.stack.isEmpty() &&
         !nav.selecting && !nav.searchOpen && nav.sheet == null
+    //禁用滑动切换tab，体验差
+    //val pagingEnabled = false
     val latestEnabled by rememberUpdatedState(pagingEnabled)
     val revision = nav.revision
     val selectedTab = nav.tab
