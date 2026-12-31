@@ -1,19 +1,12 @@
-# Android App（applicationId com.fluxdown.app）→ release 签名 APK（universal + 各 ABI）。
-# project 选工程：mobile = 现役 mobile/Android（缺省），app = NSH 重写版 app/android；两者同一签名，可互相覆盖安装。
-# 流程与本机一致，全部在所选工程的 scripts/package.sh：
-#   cargo-ndk 交叉编译 fluxdown_mobile（release）→ :app:assembleRelease（ABI 拆包 + universal）→ apksigner 校验。
+# Android App（com.fluxdown.app）→ 签名 APK（universal + 各 ABI）。
+# project: mobile = 现役原生版（mobile/Android），app = NSH 重写版（app/android）；同签名可互相覆盖安装。
+# 构建全部在所选工程的 scripts/package.sh：cargo-ndk 编译 → :app:assembleRelease → apksigner 校验。
 #
-# 手动运行（workflow_dispatch）＝ 发布 Release：
-#   构建签名后自动打 android-vX.Y.Z tag 并创建 GitHub Release。
-#   - version 必填（X.Y.Z 或 X.Y.Z-后缀，即 versionName；versionCode 由 X.Y.Z 派生）
-#   - 可选勾选「预发布」（默认否 = 正式发布）；Release 描述固定为简短几行
-#   - 全部 APK 打进一个 zip 后删除原始 APK 再上传（另附 SHA256SUMS.txt），成功路径不出 artifact
-#   - tag 用 android- 前缀而非 v*：避免误触 release.yml 监听 v* tag 的统一发布流水线
-# 被 test-package.yml（target=android-native / all）以 workflow_call 复用时行为不变：
-#   只出 artifact、不发布、不打 tag。
-# 签名用 ANDROID_NATIVE_*，与旧 Flutter APK 的密钥不同，不能互相覆盖安装；缺少签名配置即失败。
-# Secrets：ANDROID_NATIVE_KEYSTORE_BASE64 / ANDROID_NATIVE_KEYSTORE_PASSWORD / ANDROID_NATIVE_KEY_ALIAS /
-#          ANDROID_NATIVE_KEY_PASSWORD / FLUXCLOUD_BASE_URL（可选）。凭据说明见 .omp/knowledge/ops.md「原生 Android 打包」。
+# 手动运行 = 发布 Release：构建后打 android-vX.Y.Z tag 并创建 GitHub Release
+#   （全部 APK 进 zip 后删原始 APK，另附 SHA256SUMS.txt；描述固定两行；成功路径不出 artifact）。
+#   tag 用 android- 前缀，避免误触 release.yml 的 v* 统一发布流水线。
+# workflow_call（test-package.yml 复用）：行为不变，只出 artifact、不发布。
+# 签名：ANDROID_NATIVE_* secrets，缺失即失败；说明见 .omp/knowledge/ops.md「原生 Android 打包」。
 
 
 
@@ -27,22 +20,28 @@ on:
   workflow_dispatch:
     inputs:
       project:
-        description: "工程：mobile = 现役原生版，app = NSH 重写版"
+        description: "mobile=原生版 app=NSH版"
         required: false
         default: mobile
         type: choice
         options: [mobile, app]
       version:
-        description: "versionName（X.Y.Z 或 X.Y.Z-后缀；versionCode 由 X.Y.Z 派生）"
+        description: "X.Y.Z 或 X.Y.Z-后缀"
         required: true
         type: string
       abis:
-        description: "逗号分隔的 ABI"
+        description: "构建 ABI"
         required: false
-        default: "arm64-v8a,x86_64"
-        type: string
+        default: "arm64-v8a"
+        type: choice
+        options:
+          - arm64-v8a
+          - 'arm64-v8a,x86_64'
+          - armeabi-v7a
+          - x86_64
+          - x86
       prerelease:
-        description: "是否预发布（默认否 = 正式发布）"
+        description: "勾选=预发布"
         required: false
         default: false
         type: boolean
