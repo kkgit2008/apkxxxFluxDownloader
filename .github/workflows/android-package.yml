@@ -2,10 +2,15 @@
 # project 选工程：mobile = 现役 mobile/Android（缺省），app = NSH 重写版 app/android；两者同一签名，可互相覆盖安装。
 # 流程与本机一致，全部在所选工程的 scripts/package.sh：
 #   cargo-ndk 交叉编译 fluxdown_mobile（release）→ :app:assembleRelease（ABI 拆包 + universal）→ apksigner 校验。
-# 只出 artifact，不发 Release、不随 v* tag 触发；release.yml 共用 package.sh 与同一套原生签名发布正式 APK。
-# 触发：
-#   - 手动：gh workflow run android-package.yml --ref main -f version=X.Y.Z[-后缀]
-#   - 被 test-package.yml（target=android-native / all）以 workflow_call 复用，可指定构建 ref。
+#
+# 手动运行（workflow_dispatch）＝ 发布 Release：
+#   构建签名后自动打 android-vX.Y.Z tag 并创建 GitHub Release。
+#   - version 必填（X.Y.Z 或 X.Y.Z-后缀，即 versionName；versionCode 由 X.Y.Z 派生）
+#   - 可选勾选「预发布」（默认否 = 正式发布）；Release 描述固定为简短几行
+#   - 全部 APK 打进一个 zip 后删除原始 APK 再上传（另附 SHA256SUMS.txt），成功路径不出 artifact
+#   - tag 用 android- 前缀而非 v*：避免误触 release.yml 监听 v* tag 的统一发布流水线
+# 被 test-package.yml（target=android-native / all）以 workflow_call 复用时行为不变：
+#   只出 artifact、不发布、不打 tag。
 # 签名用 ANDROID_NATIVE_*，与旧 Flutter APK 的密钥不同，不能互相覆盖安装；缺少签名配置即失败。
 # Secrets：ANDROID_NATIVE_KEYSTORE_BASE64 / ANDROID_NATIVE_KEYSTORE_PASSWORD / ANDROID_NATIVE_KEY_ALIAS /
 #          ANDROID_NATIVE_KEY_PASSWORD / FLUXCLOUD_BASE_URL（可选）。凭据说明见 .omp/knowledge/ops.md「原生 Android 打包」。
@@ -36,6 +41,11 @@ on:
         required: false
         default: "arm64-v8a,x86_64"
         type: string
+      prerelease:
+        description: "是否预发布（默认否 = 正式发布）"
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       ref:
@@ -64,6 +74,9 @@ jobs:
     # cargo-ndk 预编译包要求 GLIBC 2.39（见 ci.yml android job），须 ≥ ubuntu-24.04。
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    # contents:write 供手动运行推 tag / 发 Release；workflow_call 受调用方权限约束（只出 artifact 用不到写权限）。
+    permissions:
+      contents: write
     env:
       CARGO_HTTP_MULTIPLEXING: "false"
       CARGO_NET_RETRY: "10"
@@ -163,7 +176,101 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/release.jks"
 
+      # ── 以下发布步骤仅手动运行（workflow_dispatch）生效；workflow_call 保持只出 artifact ──
+
+      - name: Generate build metadata
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SHORT_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Resolve release tag
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+
+          # android- 前缀避开 release.yml 监听的 v* tag（否则会触发统一发布流水线）
+          tag="android-v${VERSION}"
+
+          # 幂等保护：tag 已存在时，仅允许「指向当前 HEAD」的复用（重跑补资产）；
+          # 指向其它提交一律报错，正式发布不静默换号
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+            existing_commit=$(git rev-list -n 1 "${tag}" 2>/dev/null || true)
+            head_commit=$(git rev-parse HEAD)
+            if [ "${existing_commit}" != "${head_commit}" ]; then
+              echo "::error::tag ${tag} 已存在且指向其它提交，请换一个版本号"
+              exit 1
+            fi
+            echo "Tag ${tag} already points at HEAD; will reuse it."
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Package APKs into zip (drop raw APKs)
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/apk"
+          zip_name="FluxDownloader-android-${VERSION}-${SHORT_SHA}.zip"
+          zip -9 "$RUNNER_TEMP/$zip_name" ./*
+          # zip 打包完成后删除原始 APK 文件（SHA256SUMS.txt 保留单独上传）
+          rm -f ./*.apk
+          {
+            echo "ZIP_PATH=$RUNNER_TEMP/$zip_name"
+            echo "SUMS_PATH=$RUNNER_TEMP/apk/SHA256SUMS.txt"
+          } >> "$GITHUB_ENV"
+
+      - name: Push tag and publish release
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ABIS: ${{ steps.meta.outputs.abis }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="android-v${VERSION}"
+
+          # 简短描述：固定两行，不使用自动生成的长变更日志
+          notes="FluxDownloader Android ${VERSION}（${PROJECT_DIR}，ABI: ${ABIS}）@ commit ${SHORT_SHA}"
+          notes+=$'\n- zip 内含 universal / 各 ABI 拆包 APK 与 SHA256SUMS.txt'
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git"
+
+          if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+            git tag "${tag}"
+            git push origin "${tag}"
+          else
+            echo "Tag ${tag} already exists; reusing it."
+          fi
+
+          prerelease_flag=""
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            prerelease_flag="--prerelease"
+          fi
+
+          # 幂等：release 已存在则只补传/覆盖资产
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists; refreshing assets."
+            gh release upload "${tag}" "${ZIP_PATH}" "${SUMS_PATH}" --clobber
+          else
+            gh release create "${tag}" "${ZIP_PATH}" "${SUMS_PATH}" \
+              ${prerelease_flag} \
+              --title "${tag}" \
+              --notes "${notes}"
+          fi
+
       - name: Upload APKs
+        if: ${{ github.event_name == 'workflow_call' }}
         uses: actions/upload-artifact@v4
         with:
           name: android-${{ inputs.project == 'app' && 'nsh' || 'native' }}-${{ steps.meta.outputs.version }}
