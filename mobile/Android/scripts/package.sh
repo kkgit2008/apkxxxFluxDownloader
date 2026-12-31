@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 打包原生 Android App（mobile/Android）为 release 签名的 APK：universal + 各 ABI 单独包。
+# 打包原生 Android App（mobile/Android）为 release 签名的 APK：各 ABI 单独包；
+# 选了两个及以上 ABI 时额外出一份 universal（单 ABI 时 universal 内容与该 ABI 包完全相同，不再产出）。
 # 本机与 CI（.github/workflows/android-package.yml）共用这一份流程。
 #
 # 用法：mobile/Android/scripts/package.sh --version X.Y.Z[-后缀] [--signing FILE] [--abis LIST] [--out DIR]
@@ -9,7 +10,7 @@
 #              FLUXDOWN_ANDROID_KEY_ALIAS / FLUXDOWN_ANDROID_KEY_PASSWORD（CI 用）；两者都没有则失败
 #   --abis     逗号分隔的 ABI，默认 arm64-v8a,x86_64（:bridge 为每个 ABI 交叉编译一份引擎库）
 #   --out      产物目录，默认 mobile/Android/build/package
-# 产物：FluxDown-<version>-android-native-{universal,<abi>}.apk + SHA256SUMS.txt
+# 产物：FluxDown-<version>-android-native-<abi>.apk + SHA256SUMS.txt（ABI ≥ 2 时另有 -universal 包）
 # 前置：JDK 17+（未设 JAVA_HOME 时回退 Android Studio 自带 JBR）、Android SDK（ANDROID_HOME 或 local.properties 的 sdk.dir）、
 #       rustup target add <各 ABI 对应三元组>、cargo install cargo-ndk。
 #       可选 FLUXCLOUD_BASE_URL（编译期写入核心；空串会被 option_env! 当成已设置，脚本会清掉）。
@@ -96,7 +97,14 @@ APK_DIR="$ANDROID_ROOT/app/build/outputs/apk/release"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 IFS=',' read -ra ABI_LIST <<< "$ABIS"
-for flavor in universal "${ABI_LIST[@]}"; do
+# universal 含全部所选 ABI，只有选了两个及以上 ABI 时才有意义；
+# 单 ABI 时它和该 ABI 包逐字节同源，纯属体积翻倍，直接不产
+if [ "${#ABI_LIST[@]}" -ge 2 ]; then
+  FLAVORS=(universal "${ABI_LIST[@]}")
+else
+  FLAVORS=("${ABI_LIST[@]}")
+fi
+for flavor in "${FLAVORS[@]}"; do
   SRC="$APK_DIR/app-$flavor-release.apk"
   [ -f "$SRC" ] || { echo "gradle produced no $SRC" >&2; exit 1; }
   DEST="$OUT/FluxDown-$VERSION-android-native-$flavor.apk"
@@ -115,6 +123,11 @@ for flavor in universal "${ABI_LIST[@]}"; do
 done
 
 echo "==> signer"
-"$APKSIGNER" verify --print-certs "$OUT/FluxDown-$VERSION-android-native-universal.apk" 2>/dev/null | grep -E 'DN|SHA-256'
+if [ -f "$OUT/FluxDown-$VERSION-android-native-universal.apk" ]; then
+  "$APKSIGNER" verify --print-certs "$OUT/FluxDown-$VERSION-android-native-universal.apk" 2>/dev/null | grep -E 'DN|SHA-256'
+else
+  # 单 ABI：没有 universal，展示实际产出的那一份
+  "$APKSIGNER" verify --print-certs "$OUT"/*.apk 2>/dev/null | grep -E 'DN|SHA-256'
+fi
 (cd "$OUT" && shasum -a 256 ./*.apk | sed 's# \./# #' > SHA256SUMS.txt && cat SHA256SUMS.txt)
 echo "==> packaged $VERSION into $OUT"
