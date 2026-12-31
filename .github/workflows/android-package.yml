@@ -36,10 +36,10 @@ on:
         type: choice
         options:
           - arm64-v8a
-          - 'arm64-v8a,x86_64'
           - armeabi-v7a
           - x86_64
           - x86
+          - all
       prerelease:
         description: "勾选=预发布"
         required: false
@@ -97,8 +97,13 @@ jobs:
             echo "::error::版本号须为 X.Y.Z 或 X.Y.Z-后缀（得到 '$INPUT_VERSION'）"
             exit 1
           fi
+          abis_in="$(tr -d '[:space:]' <<< "$INPUT_ABIS")"
+          # all = 全部四个 ABI
+          if [ "$abis_in" = "all" ]; then
+            abis_in="arm64-v8a,armeabi-v7a,x86_64,x86"
+          fi
           TRIPLES=""
-          IFS=',' read -ra ABI_LIST <<< "$(tr -d '[:space:]' <<< "$INPUT_ABIS")"
+          IFS=',' read -ra ABI_LIST <<< "$abis_in"
           for abi in "${ABI_LIST[@]}"; do
             case "$abi" in
               arm64-v8a) t=aarch64-linux-android ;;
@@ -111,7 +116,7 @@ jobs:
           done
           {
             echo "version=$INPUT_VERSION"
-            echo "abis=$(tr -d '[:space:]' <<< "$INPUT_ABIS")"
+            echo "abis=$abis_in"
             echo "triples=$TRIPLES"
           } >> "$GITHUB_OUTPUT"
 
