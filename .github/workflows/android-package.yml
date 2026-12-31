@@ -6,7 +6,7 @@
 #   （全部 APK 进 zip 后删原始 APK，另附 SHA256SUMS.txt；描述固定两行；成功路径不出 artifact）。
 #   tag 用 android- 前缀，避免误触 release.yml 的 v* 统一发布流水线。
 # workflow_call（test-package.yml 复用）：行为不变，只出 artifact、不发布。
-# 签名：ANDROID_NATIVE_* secrets，缺失即失败；说明见 .omp/knowledge/ops.md「原生 Android 打包」。
+# 签名：每次运行临时生成默认 debug 密钥（androiddebugkey），零 secrets 依赖；正式分发前可自行重签。
 
 
 
@@ -120,6 +120,12 @@ jobs:
             echo "triples=$TRIPLES"
           } >> "$GITHUB_OUTPUT"
 
+          # 同时写入 GITHUB_ENV，后续 zip / tag / release 步骤直接可用（避免 unbound variable）
+          {
+            echo "VERSION=$INPUT_VERSION"
+            echo "ABIS=$abis_in"
+          } >> "$GITHUB_ENV"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -146,39 +152,32 @@ jobs:
       - if: inputs.project == 'app'
         uses: ./.github/actions/setup-nsh
 
-      - name: Decode signing keystore
-        env:
-          ANDROID_NATIVE_KEYSTORE_BASE64: ${{ secrets.ANDROID_NATIVE_KEYSTORE_BASE64 }}
+      - name: Prepare debug keystore
         run: |
-          if [ -z "$ANDROID_NATIVE_KEYSTORE_BASE64" ]; then
-            echo "::error::ANDROID_NATIVE_KEYSTORE_BASE64 未配置"
-            exit 1
-          fi
-          umask 077
-          echo "$ANDROID_NATIVE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          # 每次运行临时生成默认参数 debug 密钥（androiddebugkey/android）；
+          # 各次构建签名不同属预期，正式分发前会自行重签
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/debug.keystore" \
+            -alias androiddebugkey \
+            -storepass android -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10950 \
+            -dname "CN=Android Debug,O=Android,C=US"
 
       # NDK：runner 预装于 $ANDROID_HOME/ndk/<版本>，:bridge 自动取最高版本。
       - name: Build, sign and verify
         env:
-          FLUXDOWN_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_NATIVE_KEYSTORE_PASSWORD }}
-          FLUXDOWN_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_NATIVE_KEY_ALIAS }}
-          FLUXDOWN_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_NATIVE_KEY_PASSWORD }}
-          FLUXCLOUD_BASE_URL: ${{ secrets.FLUXCLOUD_BASE_URL }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          ABIS: ${{ steps.meta.outputs.abis }}
+          FLUXDOWN_ANDROID_KEYSTORE: ${{ runner.temp }}/debug.keystore
+          FLUXDOWN_ANDROID_KEYSTORE_PASSWORD: android
+          FLUXDOWN_ANDROID_KEY_ALIAS: androiddebugkey
+          FLUXDOWN_ANDROID_KEY_PASSWORD: android
         run: |
-          FLUXDOWN_ANDROID_KEYSTORE="$RUNNER_TEMP/release.jks" \
-            "$PROJECT_DIR/scripts/package.sh" --version "$VERSION" --abis "$ABIS" --out "$RUNNER_TEMP/apk"
+          "$PROJECT_DIR/scripts/package.sh" --version "$VERSION" --abis "$ABIS" --out "$RUNNER_TEMP/apk"
           {
             echo "### Android ${VERSION}（${PROJECT_DIR}）"
             echo '```'
             cat "$RUNNER_TEMP/apk/SHA256SUMS.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Remove credentials
-        if: always()
-        run: rm -f "$RUNNER_TEMP/release.jks"
 
       # ── 以下发布步骤仅手动运行（workflow_dispatch）生效；workflow_call 保持只出 artifact ──
 
@@ -191,8 +190,6 @@ jobs:
 
       - name: Resolve release tag
         if: ${{ github.event_name == 'workflow_dispatch' }}
-        env:
-          VERSION: ${{ steps.meta.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -232,10 +229,8 @@ jobs:
       - name: Push tag and publish release
         if: ${{ github.event_name == 'workflow_dispatch' }}
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ steps.meta.outputs.version }}
-          ABIS: ${{ steps.meta.outputs.abis }}
           IS_PRERELEASE: ${{ inputs.prerelease }}
         shell: bash
         run: |
@@ -248,7 +243,7 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote set-url origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git"
+          git remote set-url origin "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git"
 
           if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
             git tag "${tag}"
